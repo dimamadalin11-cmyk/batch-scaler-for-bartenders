@@ -13,7 +13,7 @@ h1{font-size:22px;margin:4px 0 14px}
 h2{font-size:15px;color:var(--mut);margin:22px 0 8px;text-transform:uppercase;letter-spacing:.04em}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
 label{display:block;font-size:12px;color:var(--mut)}
-input,textarea{width:100%;font:inherit;font-size:16px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin-top:3px;min-height:44px}
+input{width:100%;font:inherit;font-size:16px;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;margin-top:3px;min-height:44px}
 .top{display:flex;gap:8px;align-items:center;margin-bottom:8px}
 .top input{margin:0}
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
@@ -29,6 +29,9 @@ button.x{min-width:44px;padding:0;color:var(--bad)}
 .rec{display:flex;gap:8px;align-items:center;margin-bottom:8px}
 .rec .nm{flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hint{font-size:12px;color:var(--mut);margin:6px 0}
+.warn,.line span.warn{color:var(--bad);font-weight:600}
+#sheet pre{font:14px/1.6 ui-monospace,monospace;white-space:pre-wrap;margin:0 0 8px}
+@media print{main>*:not(#sheet){display:none!important}#sheet{border:0;background:none}#sheet .row,#pmsg{display:none}:root,html,body{background:#fff!important;color:#000!important}}
 </style></head>
 <body><main>
 <h1>🍸 Batch Scaler</h1>
@@ -37,6 +40,7 @@ button.x{min-width:44px;padding:0;color:var(--bad)}
 <select id="mode"><option value="drinks">Number of drinks</option><option value="bottles">Finished bottles</option></select></label>
 <div id="mDrinks"><label>Drinks<input id="drinks" type="number" inputmode="numeric" min="0" value="150"></label></div>
 <div id="mBottles" hidden><label>Bottles to make<input id="bcount" type="number" inputmode="numeric" min="0" value="10"></label><label>Finished bottle ml<input id="bsize" type="number" inputmode="decimal" min="0" value="700"></label></div>
+<label>Dilution % (water added to the batch)<input id="dil" type="number" inputmode="decimal" min="0" value="0"></label>
 <h2>Ingredients</h2>
 <div id="rows"></div>
 <button id="add">+ Add ingredient</button>
@@ -44,6 +48,9 @@ button.x{min-width:44px;padding:0;color:var(--bad)}
 <h2>Result</h2>
 <div class="card" id="res"></div>
 <div class="hint">Cost counts whole bottles, since you cannot buy part of one. Prices in RON.</div>
+
+<button id="prep">Prep sheet</button>
+<div class="card" id="sheet" hidden><pre id="sheettext"></pre><div class="row"><button id="copy">Copy</button><button id="print">Print</button></div><div class="hint" id="pmsg"></div></div>
 
 <h2>Save recipe</h2>
 <div class="row">
@@ -57,17 +64,19 @@ button.x{min-width:44px;padding:0;color:var(--bad)}
 <div class="hint" id="where"></div>
 
 <h2>Backup</h2>
-<textarea id="bk" rows="5" placeholder="Export fills this box. To import, paste a backup here."></textarea>
-<div class="row" style="margin-top:8px"><button id="exp">Export</button><button id="imp">Import</button></div>
+<div class="row"><button id="exp">Export to file</button><button id="imp">Import from file</button></div>
+<input id="file" type="file" accept=".json,.txt,application/json,text/plain" hidden>
+<div class="hint" id="bmsg">Export saves all your recipes as a file. Import reads that file back.</div>
 
 <script>
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:2}):"–";
 const LS="batchScalerRecipes";
+const DRAFT="batchScalerDraft";
 let items=[{name:"Gin",ml:30,size:700,price:""},{name:"Campari",ml:30,size:1000,price:""},{name:"Vermouth",ml:30,size:1000,price:""}];
 let recipes=[],dbCol=null,local={};
-
+const num=v=>Math.max(0,+v||0);
 function renderRows(){
   $("#rows").innerHTML=items.map((it,i)=>`<div class="card" data-i="${i}">
   <div class="top"><input data-k="name" placeholder="Ingredient" value="${esc(it.name)}"><button class="x" aria-label="Remove ingredient">✕</button></div>
@@ -77,94 +86,161 @@ function renderRows(){
     <label>Price / bottle<input data-k="price" type="number" inputmode="decimal" min="0" placeholder="0" value="${esc(it.price)}"></label>
   </div></div>`).join("");
 }
-function drinksNow(){
-  if($("#mode").value!=="bottles")return +$("#drinks").value||0;
-  const per=items.reduce((s,it)=>s+(+it.ml||0),0);
-  return per>0?Math.round((+$("#bcount").value||0)*(+$("#bsize").value||0)/per):0;
+function getState(){
+  return {name:$("#rname").value,mode:$("#mode").value,drinks:$("#drinks").value,bcount:$("#bcount").value,bsize:$("#bsize").value,dil:$("#dil").value,items:items.map(x=>({...x}))};
 }
-function calc(){
-  const n=drinksNow();let L=0,C=0;
+// Accepts drafts, saved recipes and backups, including ones made before mode and dilution existed.
+function clean(r){
+  return {mode:r.mode==="bottles"?"bottles":"drinks",drinks:r.drinks??0,bcount:r.bcount??10,bsize:r.bsize??700,dil:r.dil??0,
+    items:(r.items||[]).map(x=>({name:String(x.name??""),ml:x.ml??"",size:x.size??"",price:x.price??""}))};
+}
+function setState(r){
+  const c=clean(r);
+  for(const k of ["mode","drinks","bcount","bsize","dil"])$("#"+k).value=c[k];
+  $("#rname").value=r.name??"";items=c.items;
+  showMode();renderRows();calc();
+}
+function showMode(){const b=$("#mode").value==="bottles";$("#mDrinks").hidden=b;$("#mBottles").hidden=!b;}
+function plan(){
+  const per=items.reduce((s,it)=>s+num(it.ml),0),d=num($("#dil").value)/100,bottles=$("#mode").value==="bottles";
+  const n=bottles?(per>0?num($("#bcount").value)*num($("#bsize").value)/(per*(1+d)):0):num($("#drinks").value);
+  let L=0,C=0,missing=false;
   const lines=items.map(it=>{
-    const amt=(+it.ml||0)*n,b=+it.size>0?Math.ceil(amt/+it.size):0,cost=b*(+it.price||0);
-    L+=amt;C+=cost;
-    return `<div class="line"><b>${esc(it.name||"Ingredient")}</b><span>${fmt(amt)} ml · ${b} bottle${b===1?"":"s"} · ${fmt(cost)} RON</span></div>`;
+    const amt=num(it.ml)*n,size=num(it.size),noSize=amt>0&&!size;
+    const b=size?Math.ceil(amt/size-1e-9):0,cost=b*num(it.price);
+    L+=amt;C+=cost;if(noSize)missing=true;
+    return {name:it.name||"Ingredient",amt,b,cost,noSize};
   });
-  $("#res").innerHTML=lines.join("")+
-   `<div class="tot"><span>Total volume</span><span class="big">${fmt(L/1000)} L</span></div>
-    <div class="tot"><span>Total cost</span><span class="big">${fmt(C)} RON</span></div>
-    <div class="tot"><span>Cost per drink</span><span>${n>0?fmt(C/n):"–"} RON</span></div>`;
+  const water=L*d;
+  return {n,bottles,lines,water,total:L+water,C,missing};
+}
+const drinksText=p=>(p.bottles?"≈ ":"")+fmt(p.n);
+const bottleText=b=>b+" bottle"+(b===1?"":"s");
+function calc(){
+  const p=plan(),atLeast=p.missing?"at least ":"";
+  $("#res").innerHTML=p.lines.map(l=>`<div class="line"><b>${esc(l.name)}</b><span>${fmt(l.amt)} ml · ${l.noSize?'<span class="warn">set bottle size</span>':bottleText(l.b)+" · "+fmt(l.cost)+" RON"}</span></div>`).join("")+
+   (p.water>0?`<div class="line"><b>Water</b><span>${fmt(p.water)} ml</span></div>`:"")+
+   (p.bottles?`<div class="tot"><span>Drinks</span><span>${drinksText(p)}</span></div>`:"")+
+   `<div class="tot"><span>Total volume</span><span class="big">${fmt(p.total/1000)} L</span></div>
+    <div class="tot"><span>Total cost</span><span class="big">${atLeast}${fmt(p.C)} RON</span></div>
+    <div class="tot"><span>Cost per drink</span><span>${p.n>0?atLeast+fmt(p.C/p.n):"–"} RON</span></div>`+
+   (p.missing?'<div class="hint warn">Cost is incomplete: a bottle size is missing.</div>':"");
+  if(!$("#sheet").hidden)renderSheet();
+}
+function renderSheet(){
+  const p=plan(),target=p.bottles?`${num($("#bcount").value)} bottles of ${num($("#bsize").value)} ml (${drinksText(p)} drinks)`:`${drinksText(p)} drinks`;
+  $("#sheettext").textContent=[
+    "PREP: "+($("#rname").value.trim()||"Batch"),new Date().toLocaleDateString(),target,"",
+    ...p.lines.map(l=>`[ ] ${l.name}: ${fmt(l.amt)} ml (${l.noSize?"bottle size missing":bottleText(l.b)})`),
+    ...(p.water>0?[`[ ] Water: ${fmt(p.water)} ml`]:[]),
+    "","Total: "+fmt(p.total/1000)+" L"
+  ].join("\n");
+}
+function changed(){
+  calc();
+  try{localStorage.setItem(DRAFT,JSON.stringify(getState()))}catch(e){}
 }
 $("#rows").addEventListener("input",e=>{
   const card=e.target.closest(".card"),k=e.target.dataset.k;
   if(!card||!k)return;
-  items[+card.dataset.i][k]=e.target.value;calc();
+  items[+card.dataset.i][k]=e.target.value;changed();
 });
 $("#rows").addEventListener("click",e=>{
   if(!e.target.closest(".x"))return;
-  items.splice(+e.target.closest(".card").dataset.i,1);renderRows();calc();
+  items.splice(+e.target.closest(".card").dataset.i,1);renderRows();changed();
 });
-$("#add").onclick=()=>{items.push({name:"",ml:"",size:"",price:""});renderRows();calc();};
-$("#drinks").addEventListener("input",calc);
-$("#bcount").addEventListener("input",calc);
-$("#bsize").addEventListener("input",calc);
-$("#mode").addEventListener("change",()=>{$("#mDrinks").hidden=$("#mode").value!=="drinks";$("#mBottles").hidden=$("#mode").value==="drinks";calc();});
+$("#add").onclick=()=>{items.push({name:"",ml:"",size:"",price:""});renderRows();changed();};
+for(const id of ["drinks","bcount","bsize","dil"])$("#"+id).addEventListener("input",changed);
+$("#mode").addEventListener("change",()=>{showMode();changed();});
+$("#rname").addEventListener("input",()=>{disarm();changed();});
+$("#prep").onclick=()=>{$("#sheet").hidden=!$("#sheet").hidden;$("#pmsg").textContent="";calc();};
+$("#copy").onclick=async()=>{
+  try{await navigator.clipboard.writeText($("#sheettext").textContent);$("#pmsg").textContent="Copied.";}
+  catch(e){$("#pmsg").textContent="Could not copy. Select the text and copy it.";}
+};
+$("#print").onclick=()=>window.print();
+// Two taps instead of confirm(), which sandboxed frames block silently.
+let armed=null;
+function disarm(){if(!armed)return;clearTimeout(armed.timer);armed.btn.textContent=armed.label;armed=null;}
+function secondTap(btn,question){
+  if(armed&&armed.btn===btn){disarm();return true;}
+  disarm();
+  armed={btn,label:btn.textContent,timer:setTimeout(disarm,4000)};
+  btn.textContent=question;
+  return false;
+}
 function msg(t){$("#msg").textContent=t;}
 function renderList(){
   const sorted=[...recipes].sort((a,b)=>String(a.name).localeCompare(String(b.name)));
-  $("#list").innerHTML=sorted.length?sorted.map(r=>`<div class="rec" data-id="${esc(r.id)}"><button class="nm">${esc(r.name)} · ${esc(r.drinks)} drinks</button><button class="x" aria-label="Delete recipe">✕</button></div>`).join(""):'<div class="hint">No saved recipes yet.</div>';
+  $("#list").innerHTML=sorted.length?sorted.map(r=>`<div class="rec" data-id="${esc(r.id)}"><button class="nm">${esc(r.name)} · ${esc(r.mode==="bottles"?r.bcount+" × "+r.bsize+" ml":fmt(+r.drinks||0)+" drinks")}</button><button class="x" aria-label="Delete recipe">✕</button></div>`).join(""):'<div class="hint">No saved recipes yet.</div>';
 }
 function useLocal(){
   try{local=JSON.parse(localStorage.getItem(LS)||"{}")}catch(e){local={}}
   recipes=Object.entries(local).map(([id,r])=>({id,...r}));renderList();
   $("#where").textContent="Saved on this device only.";
 }
+const idFor=name=>"r-"+(name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")||Date.now());
 $("#save").onclick=async()=>{
   const name=$("#rname").value.trim();
   if(!name){$("#rname").focus();return;}
-  const rec={name,drinks:drinksNow(),items:items.map(x=>({...x}))};
+  const old=recipes.find(r=>r.id===idFor(name));
+  if(old&&!secondTap($("#save"),"Replace?")){msg(`"${old.name}" already exists. Tap again to replace it.`);return;}
   try{
-    await put(rec);
+    await put({...getState(),name,drinks:plan().n});
     msg("Saved: "+name);
   }catch(e){msg("Could not save. Try again.");}
 };
 $("#list").addEventListener("click",async e=>{
   const row=e.target.closest(".rec");if(!row)return;
   const id=row.dataset.id,r=recipes.find(x=>x.id===id);if(!r)return;
-  if(e.target.closest(".x")){
+  const x=e.target.closest(".x");
+  if(x){
+    if(!secondTap(x,"Delete?"))return;
     try{
       if(dbCol){await dbCol.doc(id).delete();}
       else{delete local[id];localStorage.setItem(LS,JSON.stringify(local));recipes=Object.entries(local).map(([k,v])=>({id:k,...v}));renderList();}
     }catch(err){msg("Could not delete.");}
     return;
   }
-  items=(r.items||[]).map(x=>({...x}));
-  $("#drinks").value=r.drinks||0;$("#rname").value=r.name;
-  renderRows();calc();msg("Loaded: "+r.name);window.scrollTo({top:0,behavior:"smooth"});
+  disarm();setState(r);changed();msg("Loaded: "+r.name);window.scrollTo({top:0,behavior:"smooth"});
 });
 
 async function put(rec){
-  const id="r-"+(rec.name.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")||Date.now());
+  const id=idFor(rec.name);
   if(dbCol){await dbCol.doc(id).set(rec);}
   else{local[id]=rec;localStorage.setItem(LS,JSON.stringify(local));recipes=Object.entries(local).map(([k,r])=>({id:k,...r}));renderList();}
 }
-$("#exp").onclick=async()=>{
-  $("#bk").value=JSON.stringify(recipes.map(({id,...r})=>r),null,1);
-  try{await navigator.clipboard.writeText($("#bk").value);msg("Copied. Paste it into Notes to keep it.");}
-  catch(e){msg("Select the text in the box and copy it.");}
+function bmsg(t){$("#bmsg").textContent=t;}
+$("#exp").onclick=()=>{
+  if(!recipes.length){bmsg("No saved recipes to export yet.");return;}
+  const file="batch-scaler-"+new Date().toLocaleDateString("sv")+".json";
+  const url=URL.createObjectURL(new Blob([JSON.stringify(recipes.map(({id,...r})=>r),null,1)],{type:"application/json"}));
+  const a=document.createElement("a");a.href=url;a.download=file;
+  document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),10000);
+  bmsg("Backup file: "+file+" (check your downloads).");
 };
-$("#imp").onclick=async()=>{
+$("#imp").onclick=()=>$("#file").click();
+$("#file").addEventListener("change",async e=>{
+  const f=e.target.files[0];if(!f)return;
   try{
-    const a=JSON.parse($("#bk").value);
+    const a=JSON.parse(await f.text());
     if(!Array.isArray(a))throw 0;
-    let n=0;
+    let n=0,over=0;
     for(const r of a){
       if(!r||typeof r.name!=="string"||!r.name.trim()||!Array.isArray(r.items))continue;
-      await put({name:r.name.trim(),drinks:+r.drinks||0,items:r.items.map(x=>({name:String(x.name??""),ml:x.ml??"",size:x.size??"",price:x.price??""}))});n++;
+      const name=r.name.trim();
+      if(recipes.some(x=>x.id===idFor(name)))over++;
+      await put({name,...clean(r)});n++;
     }
-    msg("Imported "+n+" recipe"+(n===1?"":"s")+". Same names were overwritten.");
-  }catch(e){msg("Could not read that. Paste a full backup from Export.");}
-};
-renderRows();calc();useLocal();
+    bmsg("Imported "+n+" recipe"+(n===1?"":"s")+(over?", replacing "+over+" with the same name.":"."));
+  }catch(err){bmsg("Could not read that file. Choose a backup made with Export.");}
+  e.target.value="";
+});
+let draft=null;
+try{draft=JSON.parse(localStorage.getItem(DRAFT))}catch(e){}
+if(draft&&Array.isArray(draft.items))setState(draft);else{renderRows();calc();}
+useLocal();
 (async()=>{
   try{
     if(!window.claude)return;
